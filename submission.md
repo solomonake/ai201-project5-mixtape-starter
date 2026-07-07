@@ -271,3 +271,58 @@ side and describe the structural difference between them, after I had already no
 step" framing rather than me just asserting it.
 
 ---
+
+### Issue #2: Friends Listening Now shows people from yesterday
+
+**How I reproduced it**: `routes/feed.py`'s `GET /feed/<user_id>/listening-now` calls
+`feed_service.get_friends_listening_now`. There's no pre-written test for this, so I
+reproduced it directly: I cleared one friend's (`kenji`) listening events down to a
+single event, then re-ran `get_friends_listening_now(nova.id)` with that one event set
+at increasing ages (20 min, 2 hours, 18 hours ago). Before any fix, kenji showed up in
+nova's "Listening Now" feed at **all three** ages, including 18 hours ago — clearly not
+"now" by any reasonable reading, and consistent with the seed data's own comment
+("Older events (1–14 days ago) — should NOT appear in 'listening now' after fix"),
+which implies they currently do.
+
+**How I found the root cause**: I read `get_friends_listening_now` top to bottom. It
+computes `cutoff = datetime.now(timezone.utc) - RECENT_THRESHOLD`, filters
+`ListeningEvent.listened_at >= cutoff`, orders descending, and dedupes to one (the most
+recent) event per friend. I checked the comparison operator and direction carefully —
+`>=` against `now - threshold` is the correct inclusive way to express "happened within
+the last `threshold`," and I confirmed with a synthetic event placed at exactly 25 hours
+old that it was correctly excluded under the *original* 24-hour threshold, and one at 20
+minutes old was correctly included. So the comparison logic itself has no bug. That
+left exactly one place the defect could be: the value of `RECENT_THRESHOLD` itself,
+defined at the top of the file as `timedelta(hours=24)`. A feature called "Listening
+Now" showing anyone active within a full rolling day is a mismatch between the constant
+chosen and what the feature name promises — and it's exactly the value the seed data's
+"older events...should NOT appear" comment is warning about.
+
+**The root cause**: `RECENT_THRESHOLD = timedelta(hours=24)` sets the "recent" window
+for the Friends Listening Now feed to a full day. The filter and dedup logic downstream
+are both correct *for whatever threshold is configured* — there's no comparison-direction
+or off-by-one bug in the query itself. The bug is that 24 hours is simply the wrong
+window for a feature meant to show who is listening *right now*: any friend who listened
+at any point in the last 24 hours (which, depending on time of day, is very likely to
+have been "yesterday" from the viewing user's perspective) is shown as currently
+listening, even many hours after they stopped.
+
+**My fix and side-effect check**: I changed `RECENT_THRESHOLD` from `timedelta(hours=24)`
+to `timedelta(hours=1)`, which is consistent with the seed data's implied boundary: the
+"recent" events it seeds are 10-20 minutes old (should show) and the "older" events start
+at 2 hours old (should not show) — any threshold strictly between those two values
+satisfies the intended behavior, and 1 hour is a clean, defensible "still an active
+listening session" window. I re-verified the boundary explicitly on both sides after the
+fix: an event 54 minutes old still shows, one 90 minutes old does not. I checked
+`get_activity_feed` (the other function in this file) since it shares the same friend-list
+lookup — it deliberately has no recency filter at all (it returns the last N events
+regardless of age), so it's unaffected by this constant. Ran the full suite afterward
+(15 passed) to confirm nothing else in `streak_service`/`search_service`/
+`playlist_service`/`notification_service` regressed.
+
+**AI usage**: I asked the assistant to help me reason through whether `>=` vs `>` at the
+cutoff boundary could be the bug before I'd settled on the threshold-value explanation —
+confirming the comparison was correct at exact boundaries (24h/25h in the original code)
+is what let me rule that out and focus on the constant itself instead.
+
+---
