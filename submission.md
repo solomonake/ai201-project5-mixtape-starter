@@ -1,0 +1,179 @@
+# Mixtape Bug Hunt — Submission
+
+## AI Usage
+
+This project was completed with Claude Code as a pairing partner. AI usage notes are
+recorded per-bug below in each root cause analysis entry. At a high level:
+
+- **Codebase orientation**: I had the assistant read every file in `app.py`, `models.py`,
+  `routes/`, and `services/` up front and summarize each module's responsibility, before
+  any bug investigation started. This is the "file summary" pattern from the project
+  brief — asking "what does this module own?" rather than "where's the bug?"
+- **Tracing execution**: For each bug, the assistant traced route → service function
+  call chains and read the code with me line by line. It did not guess at root causes
+  before reading the actual functions.
+- **Verifying, not trusting, AI-driven hypotheses**: For Issue #3 specifically, the
+  assistant's first hypothesis (SQL join causes duplicate rows) was verified empirically
+  by compiling the raw SQL and counting actual DB rows — and this led to a genuinely
+  useful discovery: the hypothesis was half right (the SQL does fan out) but the
+  user-visible symptom didn't reproduce because of an ORM-level auto-dedup behavior we
+  had to test for directly, not infer. This is called out explicitly in that bug's entry
+  because it's a case where blindly trusting the "obvious" AI-generated diagnosis would
+  have been *wrong* about what a tester would actually observe.
+- **Executing standard debugging techniques**: pytest runs, `flask shell`-equivalent
+  direct Python calls (`with app.app_context():`), and inspecting compiled SQL/raw DB
+  rows were all run and read by me, not just asserted by the assistant.
+
+---
+
+## Codebase Map
+
+### Main files
+
+- **`app.py`** — Flask application factory (`create_app`). Initializes the single
+  `SQLAlchemy` `db` instance, configures the database URI (defaults to a local
+  `sqlite:///mixtape.db` file, overridable via `DATABASE_URL` env var for tests, which
+  use `sqlite:///:memory:`), registers all four blueprints under URL prefixes
+  (`/songs`, `/playlists`, `/users`, `/feed`), and calls `db.create_all()`. There is no
+  `if __name__` production entrypoint used for running the app — the project explicitly
+  requires `flask run` via the app factory to avoid a double-import of the `db` object.
+
+- **`models.py`** — All SQLAlchemy models and association tables:
+  - `User` — has `listening_streak` (int) and `last_listened_at` (datetime) columns used
+    by the streak feature; a self-referential many-to-many `friends` relationship via the
+    `friendships` association table (rows are inserted in both directions manually,
+    there's no automatic mirroring at the ORM level).
+  - `Song` — has a `tags` many-to-many relationship (via `song_tags`) loaded with
+    `lazy="subquery"`, meaning tags are fetched in a second query as soon as any Song is
+    loaded, independent of however the Song itself was queried.
+  - `ListeningEvent` — one row per "user listened to song" action; the primary drivers of
+    both streaks and the friends feed.
+  - `Rating` — one row per (user, song) pair, enforced by a `UniqueConstraint`; ratings
+    are upserted (see `rate_song`), not accumulated.
+  - `Playlist` — has a `songs` many-to-many relationship via `playlist_entries`, which
+    (unusually for an association table) carries extra columns: `position` (explicit
+    ordering, not insertion order), `added_by`, and `added_at`.
+  - `Notification` — generic notification row with a `notification_type` string and a
+    pre-rendered `body` string (no templating at read time — the message text is baked
+    in at creation time).
+
+- **`routes/`** — one blueprint per resource (`songs`, `playlists`, `users`, `feed`).
+  Every route does request parsing (reading `request.args`/`request.get_json()`),
+  delegates immediately to a `services/` function, and formats the response
+  (`jsonify(...)`, translating a raised `ValueError` into a 400/404). No business logic
+  lives in the routes layer — this is a consistent pattern across the whole app.
+
+- **`services/`** — all business logic:
+  - `streak_service.py` — `record_listening_event` creates a `ListeningEvent` and calls
+    `update_listening_streak`, which compares calendar dates (`.date()`) to decide
+    whether to no-op, increment, or reset the streak.
+  - `feed_service.py` — `get_friends_listening_now` (recency-windowed, deduplicated to
+    one song per friend) and `get_activity_feed` (last N events, no recency filter).
+  - `search_service.py` — `search_songs` (ILIKE match on title/artist) and `get_song`.
+  - `notification_service.py` — `create_notification` (the shared helper), plus two
+    call sites that are supposed to use it: `add_to_playlist` (notifies the original
+    sharer when someone else adds their song to a playlist) and `rate_song` (saves/
+    upserts a `Rating` — notably does **not** call `create_notification`, see Issue #4).
+  - `playlist_service.py` — `create_playlist`, `get_playlist_songs` (ordered by the
+    `position` column on `playlist_entries`), `get_playlist`, `get_user_playlists`.
+
+- **`seed_data.py`** — populates 5 users with pre-established friendships, 13 songs
+  split deliberately into 0-tag / 1-tag / 3-tag groups (to expose Issue #3), listening
+  events split into a "recent" group (10-20 minutes old) and an "older" group (2-58
+  hours old, to expose Issue #2), 3 playlists with 5-7 ordered songs each (to expose
+  Issue #5), and one pre-existing "song added to playlist" notification (the working
+  pattern Issue #4's fix should mirror).
+
+- **`tests/`** — `test_streaks.py`, `test_search.py`, `test_playlists.py` already encode
+  the expected (bug-free) behavior for Issues #1, #3, and #5, including comments naming
+  the exact wrong value the bug currently produces (e.g. "Bug causes this to return 4").
+  There is no `test_feed.py` or notification test — Issues #2 and #4 have no pre-written
+  regression coverage.
+
+### Pattern I noticed
+
+Every route is a thin adapter: parse input → call one service function → serialize
+output. All business logic and all five bugs live in `services/`, exactly as the README
+states. Service functions consistently do a "does this ID exist?" `ValueError` guard at
+the top before touching related data, and routes consistently translate `ValueError` into
+an HTTP error response with the same message. This makes tracing straightforward: find
+the route, find its one service call, read that function top to bottom.
+
+### Data flow — a user adds a friend's song to a playlist (working notification path)
+
+1. `POST /playlists/<playlist_id>/songs` with `{song_id, added_by}` hits
+   `add_song()` in `routes/playlists.py`.
+2. The route validates presence of `song_id`/`added_by` and calls
+   `notification_service.add_to_playlist(playlist_id, song_id, added_by)`.
+3. `add_to_playlist` loads the `Song`, the adding `User`, and the `Playlist` (each raises
+   `ValueError` → 400 if missing). If the song isn't already in the playlist, it appends
+   it to `playlist.songs` (writing a row into the `playlist_entries` association table)
+   and commits.
+4. If the person who added the song is **not** the same person who originally shared it
+   (`song.shared_by != added_by_user_id`), it calls
+   `create_notification(user_id=song.shared_by, notification_type="song_added_to_playlist", body=...)`.
+5. `create_notification` builds a `Notification` row and commits it. The original
+   sharer will see it the next time they call `GET /users/<id>/notifications`.
+
+This "check the actor isn't the same person as the original sharer, then call
+`create_notification` with a pre-rendered body string" pattern is the one Issue #4's
+fix needs to replicate in `rate_song`, which currently has no equivalent step 4/5 at all.
+
+---
+
+## Root Cause Analysis Entries
+
+### Issue #1: My listening streak keeps resetting
+
+**How I reproduced it**: `tests/test_streaks.py` already contains
+`test_streak_increments_on_sunday`, which listens on a Saturday then a Sunday and
+asserts the streak goes from 1 to 2. Running `pytest tests/test_streaks.py -v` before
+any fix showed this test failing with `assert 1 == 2` — the streak was reset to 1
+instead of incrementing. I also reproduced it independently by calling
+`update_listening_streak` directly in a Python shell with two consecutive
+`datetime`s (a Saturday and the following Sunday, both `tzinfo=timezone.utc`) and
+observing `user.listening_streak` end at 1, not 2.
+
+**How I found the root cause**: `routes/users.py`'s `/streak` route calls
+`services.streak_service.get_streak`, which just reads `user.listening_streak` — no
+logic there. The logic lives in `update_listening_streak`, which I read top to bottom.
+The function computes `days_since_last = (today - last_date).days` and branches on it.
+The branch for the consecutive-day case reads:
+```python
+elif days_since_last == 1 and today.weekday() != 6:
+    user.listening_streak += 1
+else:
+    user.listening_streak = 1
+```
+The moment I saw the `today.weekday() != 6` clause bolted onto an otherwise-simple
+"was it exactly one day later" check, it was clearly unrelated to the actual condition
+being tested (consecutive days) — there's no reason a same-length gap should be
+treated differently depending on which day of the week it lands on. That's what made
+me confident this was the exact line, not just a suspicious area.
+
+**The root cause**: Python's `datetime.weekday()` returns `0` for Monday through `6`
+for Sunday. The code's condition `today.weekday() != 6` means "and today is not
+Sunday." So the increment branch only runs when the gap is exactly one day **and**
+today isn't a Sunday. On any Sunday, even though `days_since_last == 1` is true (the
+user listened on consecutive days), the `and` clause makes the whole condition `False`,
+so execution falls through to the `else` branch and the streak is reset to 1 instead of
+incremented. Every week, a user's streak silently resets on Sunday even though they
+listened every single day.
+
+**My fix and side-effect check**: I removed the `and today.weekday() != 6` clause
+entirely, leaving `elif days_since_last == 1:`. The docstring's own stated rule is "If
+the user listened yesterday: streak increments by 1" — no day-of-week exception is
+part of the intended behavior, and there's no other code path that relies on this
+comparison. After the fix, all 5 tests in `test_streaks.py` pass, including
+`test_streak_increments_on_sunday`. I ran the full suite (`pytest tests/`) afterward
+to confirm the other two files (`test_search.py`, `test_playlists.py`) were unaffected
+by this change, since they don't touch `streak_service.py` at all — they were, as
+expected, unaffected (their failures are pre-existing, unrelated bugs #3/#5).
+
+**AI usage**: I asked the assistant to explain what `datetime.weekday()` returns
+compared to `isoweekday()` after I had already isolated the suspicious line myself, to
+confirm my reading that `6` means Sunday under the `weekday()` convention (Monday=0).
+That confirmation, plus the failing test, is what gave me confidence in the diagnosis —
+not the AI guessing at the bug from the outset.
+
+---
