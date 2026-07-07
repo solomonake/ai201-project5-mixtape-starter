@@ -326,3 +326,86 @@ confirming the comparison was correct at exact boundaries (24h/25h in the origin
 is what let me rule that out and focus on the constant itself instead.
 
 ---
+
+### Issue #3: The same song keeps showing up twice in search
+
+**How I reproduced it — and the surprise I found**: `tests/test_search.py` already has
+`test_search_no_duplicates_multi_tag_song`, with a comment saying "Should be 1, bug
+causes it to be 3" for a song with 3 tags. Running it *before touching any code*, it
+**passed**. I also called `search_songs()` directly against real seeded data (which has
+songs with 0, 1, and 3 tags specifically to expose this bug) and hit the actual
+`/songs/search` HTTP endpoint via Flask's test client — both returned exactly 1 result
+per song, no duplicates, across every query I tried, including broad ones matching most
+of the seeded songs at once.
+
+At that point I had two options: conclude there was no bug to fix, or dig into *why* a
+join that clearly looks like it should fan out wasn't doing so. I compiled the ORM
+query's actual SQL and ran it directly against the raw SQLite connection (bypassing the
+ORM's result-mapping step) to see the true row count the database returns, independent
+of anything Python does with those rows afterward.
+
+**How I found the root cause**: The raw SQL is:
+```sql
+SELECT song.* FROM song LEFT OUTER JOIN song_tags ON song.id = song_tags.song_id
+WHERE lower(song.title) LIKE lower(?) OR lower(song.artist) LIKE lower(?)
+```
+Executing this directly against the database for the 3-tag song "Crown Heights Anthem"
+returned **3 identical rows** — one per matching `song_tags` row, exactly the fanout
+I originally expected. So the bug *is* really there at the SQL level. The reason it
+doesn't surface as a symptom through `search_songs()` is that `db.session.query(Song)`
+uses SQLAlchemy's legacy `Query` API, which auto-deduplicates full-entity results by
+primary key when you call `.all()` — a real, documented but easy-to-miss SQLAlchemy
+behavior that's specific to that particular query API (the newer `select()` +
+`session.execute()` API does *not* do this automatically). That's why the pre-written
+test passes despite the join doing exactly what a "duplicate results" bug report would
+describe underneath.
+
+The other thing that confirmed this was the actual, fixable defect (not a red herring):
+the `.filter()` clause never references anything from the `song_tags` join — it only
+checks `Song.title` and `Song.artist`. The join contributes nothing to filtering or to
+the returned columns; it exists for no functional reason and only creates row-multiplication
+risk.
+
+**The root cause**: `search_songs()` joins `Song` to the `song_tags` association table
+via `.outerjoin(song_tags, Song.id == song_tags.c.song_id)`, but the search filter never
+uses that join — tags are separately loaded per-song via the `Song.tags` relationship
+(`lazy="subquery"`) inside `to_dict()`. Because the join is on a one-to-many edge from
+the join's perspective (one song row joins to N `song_tags` rows for a song with N
+tags), the underlying SQL query returns N duplicate copies of any song with N ≥ 2 tags.
+Today, this row multiplication is invisible to any caller that goes through
+`db.session.query(...).all()`, because that specific SQLAlchemy API happens to collapse
+duplicate entities by primary key before returning them — but that's an implementation
+detail of one specific ORM query style, not something the code was written to rely on
+intentionally (nothing in `search_songs` suggests the author knew about or was counting
+on this behavior). If this query were ever rewritten to use the 2.0-style `select()` +
+`session.execute()` API — a very plausible future refactor, since it's the API
+SQLAlchemy's own docs now lead with — the exact "song appears N times, once per tag"
+bug the test was written to guard against would reappear immediately, with the existing
+test suite offering no protection because it only asserts on the current code path.
+
+**My fix and side-effect check**: I removed the `.outerjoin(song_tags, ...)` clause
+entirely, since it serves no filtering or column-selection purpose in this function —
+tags are loaded independently through the `Song.tags` relationship regardless of how
+`Song` itself was queried. I also removed the now-unused `song_tags` import. This
+eliminates the row multiplication at the SQL level (verified: querying the raw compiled
+SQL for the 3-tag song now returns exactly 1 row, not 3), rather than relying on the
+ORM's incidental entity deduplication to paper over it. I confirmed `to_dict()`'s
+`"tags"` list still populates correctly for the 3-tag song after the join removal
+(`['rap', 'hip-hop', 'boom bap']`), since tag loading is independent of this query. I
+re-ran the full suite (15 passed) to confirm no other search behavior — matching by
+title, by artist, empty-query handling, 0-tag and 1-tag songs — regressed.
+
+**AI usage**: This is the one bug where I want to flag AI usage carefully. My first
+instinct (and the assistant's first hypothesis, which matched mine) was "the join causes
+duplicates, add `.distinct()`." Reading the pre-written test alone would have supported
+that without question. It was only by insisting on an actual HTTP-level reproduction
+before writing any fix — the project brief's core discipline — that I found the
+hypothesis didn't reproduce as expected, which led to the deeper (and more accurate)
+finding about legacy-`Query` auto-dedup. I used the assistant to help interpret *why*
+the raw-row and ORM-row counts disagreed (asking it to explain the difference between
+SQLAlchemy's legacy `Query` and 2.0-style `select()` result handling), but the
+disagreement itself was only found by testing, not by asking the AI to guess at the bug
+up front — a good example of why the brief warns that AI is unreliable for diagnosing
+bugs without first reproducing them yourself.
+
+---
