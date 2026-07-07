@@ -177,3 +177,43 @@ That confirmation, plus the failing test, is what gave me confidence in the diag
 not the AI guessing at the bug from the outset.
 
 ---
+
+### Issue #5: The last song in a playlist never shows up
+
+**How I reproduced it**: `tests/test_playlists.py::test_playlist_returns_all_songs`
+seeds a playlist with 5 songs and asserts `get_playlist_songs` returns all 5. Before any
+fix, `pytest tests/test_playlists.py -v` failed with `assert 4 == 5` — the comment on
+that line already says "Bug causes this to return 4." I also reproduced this by calling
+`playlist_service.get_playlist_songs()` directly against a real seeded playlist (7 songs
+in "Late Night Vibes") and counting 6 results instead of 7.
+
+**How I found the root cause**: `routes/playlists.py`'s `GET /playlists/<id>/songs`
+route calls `playlist_service.get_playlist_songs(playlist_id)` with no other logic. I
+read that function top to bottom: it loads the `Playlist`, then queries `Song` joined to
+`playlist_entries` filtered by `playlist_id`, ordered ascending by `position`. That query
+itself is correct — it's exactly the query the docstring describes. The very last line,
+though, is `return [song.to_dict() for song in songs[:-1]]`. The `[:-1]` slice stood out
+immediately against the docstring three lines above it, which explicitly says "This
+function returns all songs in the playlist" — the code directly contradicts its own
+documentation, which is what made me confident this one line was the entire bug, not
+just a symptom of something upstream in the query.
+
+**The root cause**: The SQL query correctly fetches every song in the playlist in
+position order. But the final list comprehension iterates over `songs[:-1]` instead of
+`songs` — a Python slice that drops the last element of the list. Since the songs are
+already ordered by position (ascending), the dropped element is always the *last* song
+in the playlist by position, regardless of how many songs the playlist has. A playlist
+with 1 song returns an empty list; a playlist with 7 songs returns 6.
+
+**My fix and side-effect check**: I changed `songs[:-1]` to `songs`, so the full
+queried list is returned. I checked `test_playlist_returns_songs_in_order` (verifies
+position ordering is preserved) and `test_empty_playlist_returns_empty_list` (verifies
+an empty playlist doesn't error) — both pass, confirming the fix doesn't affect ordering
+or the empty-playlist edge case, only the count. I also re-ran the full suite
+(`pytest tests/`, 13 passed) to confirm this change didn't affect the unrelated
+streak/search test files.
+
+**AI usage**: None needed beyond reading the diff between the docstring and the code —
+this bug was visible on inspection once I reached the function.
+
+---
