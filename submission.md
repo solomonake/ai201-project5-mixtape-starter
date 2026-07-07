@@ -217,3 +217,57 @@ streak/search test files.
 this bug was visible on inspection once I reached the function.
 
 ---
+
+### Issue #4: I got notified when a friend added my song to a playlist but not when they rated it
+
+**How I reproduced it**: There was no existing test for this, so I reproduced it
+directly: in a Python shell (`with app.app_context():`), I picked a seeded song, noted
+its `shared_by` user, called `services.notification_service.rate_song()` as a
+*different* user rating that song, and then called `get_notifications(sharer_id)`
+before and after. The notification count didn't change — rating a friend's song
+produced zero new notifications for the sharer, even though the corresponding
+"added to playlist" flow (`add_to_playlist`) does produce one.
+
+**How I found the root cause**: `routes/songs.py`'s `POST /songs/<id>/rate` route calls
+`notification_service.rate_song`. I opened `notification_service.py` and read
+`rate_song` end to end: it validates the score, loads the `Song` and the rating
+`User`, upserts a `Rating` row, commits, and returns. Nothing in that function ever
+calls `create_notification`. To be sure this was actually missing and not just named
+differently, I compared it line-by-line against `add_to_playlist` in the same file,
+which follows the exact same shape (load song, load actor, do the actual write,
+commit) but has one extra step at the end:
+```python
+if song.shared_by != added_by_user_id:
+    create_notification(user_id=song.shared_by, notification_type="song_added_to_playlist", body=...)
+```
+`rate_song` has no equivalent block at all. That's what made me confident the root
+cause was a missing step, not a mistyped condition — there was nothing to fix a typo
+in, because the whole notify step didn't exist yet.
+
+**The root cause**: `notification_service.py` has one shared helper,
+`create_notification()`, and the pattern for using it is "after the real write commits,
+check the actor isn't the song's original sharer, then call `create_notification` with a
+pre-rendered body string." `add_to_playlist` follows this pattern; `rate_song` never
+adopted it. This is an architectural/consistency gap — the notification system exists
+and works, but a second call site that should participate in it was never wired up when
+`rate_song` was written. Nothing was ever built for the reverse case: a friend rates
+your song, and you never hear about it.
+
+**My fix and side-effect check**: I added the same pattern to `rate_song`, after the
+`db.session.commit()` that saves the rating: check `song.shared_by != user_id` (so
+rating your own shared song doesn't self-notify) and call `create_notification` with
+`notification_type="song_rated"` and a body naming the rater, the song, and the score.
+I verified this manually against real seeded data (notification count went from 1 to 2,
+with the correct body text). I then wrote `tests/test_notifications.py` (no such test
+file existed before) covering both the notify case and the don't-notify-yourself case,
+and confirmed the notify test fails against the pre-fix code (`git stash` the fix,
+re-run — `assert 0 == 1` failure) and passes after. I also re-ran the full suite (15
+passed) to confirm `add_to_playlist`'s existing notification behavior and the upsert
+logic in `rate_song` (updating an existing rating's score) were unaffected.
+
+**AI usage**: I asked the assistant to place `add_to_playlist` and `rate_song` side by
+side and describe the structural difference between them, after I had already noticed
+`rate_song` had no notification call. That comparison is what confirmed the "missing
+step" framing rather than me just asserting it.
+
+---
